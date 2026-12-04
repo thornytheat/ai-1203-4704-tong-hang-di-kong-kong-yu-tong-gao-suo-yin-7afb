@@ -23,6 +23,19 @@ class DispatchReceiptRecord(NamedTuple):
     hits: tuple[dict[str, Any], ...]
     diagnostics: tuple[str, ...]
     issued_utc: str
+    # M8 ranking-version provenance: which ranking generation produced the hits,
+    # the frozen profile/query needed to replay the order after a version withdrawal,
+    # and the rollout gate/credential basis adjudicated for this route.
+    ranking_version: str = "v1"
+    ranking_profile_fingerprint: str = ""
+    ranking_profile: dict[str, Any] | None = None
+    query_snapshot: dict[str, Any] | None = None
+    rollout_basis: dict[str, Any] | None = None
+
+    @property
+    def ranking_version_id(self) -> str:
+        """Alias for callers that name the field ranking_version_id."""
+        return self.ranking_version
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -41,6 +54,12 @@ class DispatchReceiptRecord(NamedTuple):
             "hits": list(self.hits),
             "diagnostics": list(self.diagnostics),
             "issued_utc": self.issued_utc,
+            "ranking_version": self.ranking_version,
+            "ranking_version_id": self.ranking_version,
+            "ranking_profile_fingerprint": self.ranking_profile_fingerprint,
+            "ranking_profile": self.ranking_profile,
+            "query_snapshot": self.query_snapshot,
+            "rollout_basis": self.rollout_basis,
         }
 
 

@@ -1,0 +1,35 @@
+{
+  "schema": "ranking-versions-v1",
+  "default_version": "v1",
+  "safety_gate": {
+    "policy": "mandatory_coverage_parity",
+    "protected_restriction_types": ["PROHIBITED"],
+    "require_baseline_protected_coverage": true,
+    "block_on_dropped_mandatory": true,
+    "description": "新版紧凑清单必须保留旧版核查清单中所有受保护（禁飞）通告；任一 PROHIBITED 掉出新版清单，该航路裁定为不可用并回退旧版。"
+  },
+  "versions": {
+    "v1": {
+      "label": "现行稳定排序（RRF 三路融合 + 曝光去偏，核查清单 Top10）",
+      "weights_source": "ranking_weights.json",
+      "checklist_top_n": 10,
+      "protected_restriction_types": ["PROHIBITED"]
+    },
+    "v2": {
+      "label": "新版紧凑核查排序（试用：融合权重重标定、清单缩短至 Top5）",
+      "checklist_top_n": 5,
+      "protected_restriction_types": ["PROHIBITED"],
+      "ranking_weights": {
+        "fusion_rrf_k": 24.0,
+        "channel_mix": {
+          "grid_proximity": 0.5,
+          "term_relevance": 0.34,
+          "altitude_overlap": 0.16
+        },
+        "softmax_scale": 4.0,
+        "exposure_decay": 0.72,
+        "default_top_n": 5
+      }
+    }
+  }
+}

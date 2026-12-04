@@ -12,6 +12,13 @@ from .airspace_grid_store import StaleEpochWriteError
 from .delta_segment_builder import SegmentChainCycleError
 from .epoch_rollback_ctl import RollbackTargetError
 from .index_orchestrator import NotamIndexOrchestrator
+from .ranking_rollout_ctl import (
+    RankingCredentialError,
+    RankingRolloutError,
+    RankingRolloutStaleError,
+    RankingVersionWithdrawnError,
+    RouteNotEligibleForRankingError,
+)
 
 RouteCallable = Callable[[NotamIndexOrchestrator, dict[str, Any], dict[str, list[str]]], tuple[int, dict[str, Any]]]
 
@@ -26,6 +33,12 @@ ROUTE_CATALOG = (
     ("GET", "/api/v1/receipts", "List recent flight dispatch receipts"),
     ("GET", "/api/v1/receipts/<receipt_id>", "Fetch persisted receipt detail by receipt_id"),
     ("POST", "/api/v1/receipts/archive", "Atomically dump receipt archive JSON with SHA-256"),
+    ("POST", "/api/v1/receipts/<receipt_id>/replay", "Recompute the signed receipt's hit order from its frozen ranking profile"),
+    ("GET", "/api/v1/ranking/versions", "List registered ranking generations and withdrawal status"),
+    ("POST", "/api/v1/ranking/adjudicate", "Adjudicate the per-route usable scope of a ranking version with coverage basis"),
+    ("POST", "/api/v1/ranking/release-applications", "Submit idempotent ranking release application and issue credential"),
+    ("GET", "/api/v1/ranking/applications/<application_id>", "Fetch a release application and its single credential"),
+    ("POST", "/api/v1/ranking/versions/withdraw", "Withdraw a ranking generation for new dispatches"),
 )
 
 
@@ -63,7 +76,19 @@ def _handle_rollback(orch: NotamIndexOrchestrator, body: dict[str, Any], _qs: di
 
 def _handle_corridor_search(orch: NotamIndexOrchestrator, body: dict[str, Any], _qs: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
     epoch_override = int(body["epoch_id"]) if body.get("epoch_id") is not None else None
-    receipt = orch.query_corridor_plan(body, epoch_id=epoch_override)
+    ranking_version = body.get("ranking_version") or body.get("ranking_version_id")
+    credential = (
+        body.get("rollout_credential")
+        or body.get("credential")
+        or body.get("credential_id")
+        or body.get("application_id")
+    )
+    receipt = orch.query_corridor_plan(
+        body,
+        epoch_id=epoch_override,
+        ranking_version=str(ranking_version) if ranking_version else None,
+        rollout_credential=credential,
+    )
     return int(HTTPStatus.OK), receipt.as_dict()
 
 
@@ -72,7 +97,19 @@ def _handle_corridor_batch(orch: NotamIndexOrchestrator, body: dict[str, Any], _
     if not isinstance(plans, list):
         raise ValueError("'plans' must be a JSON array")
     epoch_override = int(body["epoch_id"]) if body.get("epoch_id") is not None else None
-    receipts = orch.query_corridor_batch(plans, epoch_id=epoch_override)
+    ranking_version = body.get("ranking_version") or body.get("ranking_version_id")
+    credential = (
+        body.get("rollout_credential")
+        or body.get("credential")
+        or body.get("credential_id")
+        or body.get("application_id")
+    )
+    receipts = orch.query_corridor_batch(
+        plans,
+        epoch_id=epoch_override,
+        ranking_version=str(ranking_version) if ranking_version else None,
+        rollout_credential=credential,
+    )
     return int(HTTPStatus.OK), {
         "count": len(receipts),
         "receipts": [r.as_dict() for r in receipts],
@@ -91,6 +128,59 @@ def _handle_archive_receipts(orch: NotamIndexOrchestrator, body: dict[str, Any],
     return int(HTTPStatus.OK), summary.as_dict()
 
 
+def _handle_ranking_versions(orch: NotamIndexOrchestrator, _body: dict[str, Any], _qs: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+    return int(HTTPStatus.OK), {"ranking_versions": orch.ranking_rollout.list_versions()}
+
+
+def _plans_from_body(body: dict[str, Any]) -> list[dict[str, Any]]:
+    plans = body.get("plans")
+    if isinstance(plans, list):
+        return [p for p in plans if isinstance(p, dict)]
+    if isinstance(body.get("plan"), dict):
+        return [body["plan"]]
+    if isinstance(body, dict) and body.get("corridor_grids"):
+        return [body]
+    raise ValueError("Request must contain 'plans' array or a single 'plan' object")
+
+
+def _handle_ranking_adjudicate(orch: NotamIndexOrchestrator, body: dict[str, Any], _qs: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+    plans = _plans_from_body(body)
+    version = str(body.get("ranking_version") or body.get("version") or "v2")
+    epoch_override = int(body["epoch_id"]) if body.get("epoch_id") is not None else None
+    adjudication = orch.adjudicate_ranking_scope(plans, ranking_version=version, epoch_id=epoch_override)
+    return int(HTTPStatus.OK), adjudication.as_dict()
+
+
+def _handle_ranking_release(orch: NotamIndexOrchestrator, body: dict[str, Any], _qs: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+    application_id = str(body.get("application_id") or "").strip()
+    if not application_id:
+        raise ValueError("'application_id' is required for a ranking release application")
+    plans = _plans_from_body(body)
+    version = str(body.get("ranking_version") or body.get("version") or "v2")
+    issuer = str(body.get("issuer", "duty_desk"))
+    record = orch.submit_ranking_release(application_id, plans, issuer=issuer, ranking_version=version)
+    # Retry of the same application returns 200 with the stored credential; first issue is 201.
+    code = int(HTTPStatus.OK) if record.idempotent_replay else int(HTTPStatus.CREATED)
+    return code, record.as_dict()
+
+
+def _handle_ranking_withdraw(orch: NotamIndexOrchestrator, body: dict[str, Any], _qs: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+    version = str(body.get("version") or body.get("ranking_version") or "v2")
+    result = orch.withdraw_ranking_version(
+        version,
+        issuer=str(body.get("issuer", "ops_chief")),
+        reason=str(body.get("reason", "")),
+    )
+    return int(HTTPStatus.OK), {"withdrawn": result}
+
+
+def _handle_replay_receipt(orch: NotamIndexOrchestrator, body: dict[str, Any], qs: dict[str, list[str]], receipt_id: str) -> tuple[int, dict[str, Any]]:
+    report = orch.replay_receipt(receipt_id)
+    if report is None:
+        return int(HTTPStatus.NOT_FOUND), {"error": "receipt_not_found", "receipt_id": receipt_id}
+    return int(HTTPStatus.OK), report.as_dict()
+
+
 DISPATCH_TABLE: dict[tuple[str, str], RouteCallable] = {
     ("GET", "/healthz"): _handle_healthz,
     ("GET", "/routes"): _handle_routes,
@@ -101,6 +191,19 @@ DISPATCH_TABLE: dict[tuple[str, str], RouteCallable] = {
     ("POST", "/api/v1/corridors/search"): _handle_corridor_search,
     ("POST", "/api/v1/corridors/batch"): _handle_corridor_batch,
     ("POST", "/api/v1/receipts/archive"): _handle_archive_receipts,
+    ("GET", "/api/v1/ranking/versions"): _handle_ranking_versions,
+    ("GET", "/api/v1/ranking"): _handle_ranking_versions,
+    ("POST", "/api/v1/ranking/adjudicate"): _handle_ranking_adjudicate,
+    ("POST", "/api/v1/ranking/rollout/adjudicate"): _handle_ranking_adjudicate,
+    ("POST", "/api/v1/ranking/gate"): _handle_ranking_adjudicate,
+    ("POST", "/api/v1/ranking/release-applications"): _handle_ranking_release,
+    ("POST", "/api/v1/ranking/release"): _handle_ranking_release,
+    ("POST", "/api/v1/ranking/applications"): _handle_ranking_release,
+    ("POST", "/api/v1/ranking/rollout/applications"): _handle_ranking_release,
+    ("POST", "/api/v1/ranking/rollout/release"): _handle_ranking_release,
+    ("POST", "/api/v1/ranking/versions/withdraw"): _handle_ranking_withdraw,
+    ("POST", "/api/v1/ranking/withdraw"): _handle_ranking_withdraw,
+    ("POST", "/api/v1/ranking/rollout/withdraw"): _handle_ranking_withdraw,
 }
 
 
@@ -144,6 +247,27 @@ class NotamDispatchHandler(BaseHTTPRequestHandler):
         clean_path = parsed.path.rstrip("/") or "/"
         qs = parse_qs(parsed.query)
 
+        # Receipt replay is a sub-resource of a signed receipt (GET or POST).
+        path_parts = clean_path.split("/")
+        if (
+            method in ("GET", "POST")
+            and len(path_parts) == 6
+            and clean_path.startswith("/api/v1/receipts/")
+            and clean_path.endswith("/replay")
+        ):
+            rcp_id = path_parts[4]
+            try:
+                _code, response = _handle_replay_receipt(self.server.orchestrator, {}, qs, rcp_id)
+                self._emit(_code, response)
+            except RankingRolloutError as exc:
+                self._emit_rollout_error(exc) if isinstance(exc, RankingRolloutStaleError) else self._emit(
+                    int(HTTPStatus.UNPROCESSABLE_ENTITY),
+                    {"error": "receipt_replay_failed", "detail": str(exc)},
+                )
+            except RuntimeError as exc:
+                self._emit(int(HTTPStatus.INTERNAL_SERVER_ERROR), {"error": "receipt_replay_state_error", "detail": str(exc)})
+            return
+
         if method == "GET" and clean_path.startswith("/api/v1/receipts/"):
             rcp_id = clean_path.split("/", 4)[-1]
             rec = self.server.orchestrator.receipt_log.load_receipt(rcp_id)
@@ -151,6 +275,15 @@ class NotamDispatchHandler(BaseHTTPRequestHandler):
                 self._emit(int(HTTPStatus.NOT_FOUND), {"error": "receipt_not_found", "receipt_id": rcp_id})
                 return
             self._emit(int(HTTPStatus.OK), rec.as_dict())
+            return
+
+        if method == "GET" and clean_path.startswith("/api/v1/ranking/applications/"):
+            app_id = clean_path.split("/", 5)[-1]
+            record = self.server.orchestrator.ranking_rollout.get_application(app_id)
+            if record is None:
+                self._emit(int(HTTPStatus.NOT_FOUND), {"error": "application_not_found", "application_id": app_id})
+                return
+            self._emit(int(HTTPStatus.OK), record.as_dict())
             return
 
         handler = DISPATCH_TABLE.get((method, clean_path))
@@ -172,10 +305,58 @@ class NotamDispatchHandler(BaseHTTPRequestHandler):
                     "detail": str(exc),
                 },
             )
+        except RankingRolloutStaleError as exc:
+            self._emit_rollout_error(exc)
+        except RankingVersionWithdrawnError as exc:
+            self._emit(
+                int(HTTPStatus.CONFLICT),
+                {
+                    "error": "ranking_version_withdrawn",
+                    "version_id": exc.version_id,
+                    "issuer": exc.issuer,
+                    "reason": exc.reason,
+                    "detail": str(exc),
+                },
+            )
+        except RankingCredentialError as exc:
+            self._emit(
+                int(HTTPStatus.FORBIDDEN),
+                {"error": "ranking_credential_rejected", "code": exc.code, "detail": str(exc)},
+            )
+        except RouteNotEligibleForRankingError as exc:
+            self._emit(
+                int(HTTPStatus.UNPROCESSABLE_ENTITY),
+                {
+                    "error": "route_not_eligible_for_ranking",
+                    "flight_plan_id": exc.decision.flight_plan_id,
+                    "reason_codes": list(exc.decision.reason_codes),
+                    "dropped_mandatory_ids": list(exc.decision.dropped_mandatory_ids),
+                    "detail": str(exc),
+                },
+            )
+        except RankingRolloutError as exc:
+            self._emit(int(HTTPStatus.BAD_REQUEST), {"error": "ranking_rollout_error", "detail": str(exc)})
         except (RollbackTargetError, SegmentChainCycleError) as exc:
             self._emit(int(HTTPStatus.UNPROCESSABLE_ENTITY), {"error": "epoch_state_error", "detail": str(exc)})
         except (KeyError, ValueError, TypeError, json.JSONDecodeError) as exc:
             self._emit(int(HTTPStatus.BAD_REQUEST), {"error": "invalid_request", "detail": str(exc)})
+
+    def _emit_rollout_error(self, exc: RankingRolloutStaleError) -> None:
+        self._emit(
+            int(HTTPStatus.CONFLICT),
+            {
+                "error": "ranking_rollout_stale_epoch",
+                "code": "ROLLOUT_CHECK_STALE_EPOCH",
+                "expected_epoch": exc.expected_epoch,
+                "head_epoch": exc.head_epoch,
+                "expected_snapshot_digest": exc.expected_digest,
+                "head_snapshot_digest": exc.head_digest,
+                "application_id": exc.application_id,
+                "credential_id": exc.credential_id,
+                "flight_plan_id": exc.plan_id,
+                "detail": str(exc),
+            },
+        )
 
     def do_GET(self) -> None:
         self._dispatch("GET")

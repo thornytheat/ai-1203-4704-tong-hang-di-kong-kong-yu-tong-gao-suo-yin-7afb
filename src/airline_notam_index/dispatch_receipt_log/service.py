@@ -37,10 +37,12 @@ class DispatchReceiptLogger:
         query: FlightCorridorQuery,
         epoch_meta: EpochCommitMeta,
         search_result: CorridorSearchResult,
+        ranking_provenance: dict[str, Any] | None = None,
     ) -> DispatchReceiptRecord:
         """Create and persist a flight dispatch receipt anchored to active epoch metadata."""
         receipt_id = f"RCP-{uuid.uuid4().hex[:12].upper()}"
         issued_utc = now_utc_iso()
+        provenance = ranking_provenance or {}
         record = DispatchReceiptRecord(
             receipt_id=receipt_id,
             flight_plan_id=query.flight_plan_id,
@@ -57,6 +59,11 @@ class DispatchReceiptLogger:
             hits=tuple(h.as_dict() for h in search_result.hits),
             diagnostics=search_result.diagnostics,
             issued_utc=issued_utc,
+            ranking_version=str(provenance.get("ranking_version", "v1")),
+            ranking_profile_fingerprint=str(provenance.get("ranking_profile_fingerprint", "")),
+            ranking_profile=provenance.get("ranking_profile"),
+            query_snapshot=provenance.get("query_snapshot"),
+            rollout_basis=provenance.get("rollout_basis"),
         )
         persist_receipt_row(
             self._db_file,
@@ -94,6 +101,11 @@ class DispatchReceiptLogger:
             hits=tuple(raw.get("hits", [])),
             diagnostics=tuple(raw.get("diagnostics", [])),
             issued_utc=str(raw["issued_utc"]),
+            ranking_version=str(raw.get("ranking_version", "v1")),
+            ranking_profile_fingerprint=str(raw.get("ranking_profile_fingerprint", "")),
+            ranking_profile=raw.get("ranking_profile"),
+            query_snapshot=raw.get("query_snapshot"),
+            rollout_basis=raw.get("rollout_basis"),
         )
 
     def recent_summaries(self, limit: int = 20) -> list[dict[str, Any]]:

@@ -12,6 +12,7 @@
 - **无损撤单回滚**：撤销问题批次或回退到历史世代时不涂改旧数据，而是校验历史快照哈希后生成单调递增的新回滚世代。
 - **批不变有效窗判定与稳定多路航路检索**：单航线与多航线拼批评估完全隔离；融合空间网格邻近、报文词项与高度层重叠三路异构分（RRF + 秩分位数 + 位置倾向纠偏），使用减极值稳定的 `logsumexp_stable` / `softmax_stable` 计算紧迫概率，并对空命中和零正样本查询返回显式安全状态码。
 - **签派回执账本与原子归档**：将每次检索的生效世代、撤单回滚来源和命中清单写入 SQLite WAL，支持原子临时文件替换导出带 SHA-256 校验的 JSON 归档。
+- **新版排序灰度裁定与回执版本存证（M8）**：`v1` 现行稳定排序与 `v2` 紧凑试用排序以带指纹的不可变画像注册；发布申请以 `application_id` 幂等签发唯一滚动凭证（超时重试返回同一凭证），凭证绑定裁定时刻的 `epoch_id + snapshot_digest`。系统逐航路比对新旧清单的受保护（`PROHIBITED` 禁飞）覆盖，新版清单丢掉任一禁飞通告的航路裁定为不可用并自动回退 `v1`；凭证使用时复验世代绑定，发布规则与新通告并发导致世代前移时拒绝凭旧核查切换（HTTP 409）。回执固化 `ranking_version`、排序画像指纹/参数、查询快照与裁定依据；新版撤回后新签派回到 `v1`，已签 `v2` 回执仍可按冻结画像逐位复算当时命中次序。
 
 ## 快速启动
 
@@ -39,6 +40,23 @@ PYTHONPATH=src python3 -m airline_notam_index.console_entry dirty-drill
 # 回读世代历史与签派回执，并原子导出归档 JSON
 PYTHONPATH=src python3 -m airline_notam_index.console_entry receipts --limit 10 --archive
 
+# 裁定新版 v2 可用的航路范围（逐航路禁飞覆盖闸门，输出每条依据）
+PYTHONPATH=src python3 -m airline_notam_index.console_entry ranking-adjudicate \
+  --plan-file sample_data/dispatch_flight_plans.json --version v2
+
+# 同一发布申请重复/超时重试只返回同一凭证（credential_id 不变，retry_count 递增）
+PYTHONPATH=src python3 -m airline_notam_index.console_entry ranking-release \
+  --application-id APP-ROLLOUT-001 --plan-file sample_data/dispatch_flight_plans.json --version v2
+
+# 持凭证按新版检索（凭证绑定裁定世代；并发新通告推进世代后会以 exit=2/HTTP 409 拒绝切换）
+PYTHONPATH=src python3 -m airline_notam_index.console_entry search \
+  --plan-file sample_data/dispatch_flight_plans.json --ranking-version v2 \
+  --rollout-credential RLC-XXXXXXXXXXXX
+
+# 撤回新版排序（新签派回 v1），并复算已签 v2 回执当时的命中次序
+PYTHONPATH=src python3 -m airline_notam_index.console_entry ranking-withdraw --version v2 --issuer ops_chief --reason 试用结束
+PYTHONPATH=src python3 -m airline_notam_index.console_entry replay-receipt --receipt-id RCP-XXXXXXXXXXXX
+
 # 启动 HTTP API 服务（默认端口 18323）
 PYTHONPATH=src python3 -m airline_notam_index.console_entry listen --host 0.0.0.0 --port 18323
 ```
@@ -53,8 +71,8 @@ curl -s http://127.0.0.1:18323/routes
 
 ## 目录结构
 
-- `configs/`：`airspace_grid.json`（低空网格邻接图与限飞严重度权重）、`ranking_weights.json`（多路融合与 Softmax 参数）
+- `configs/`：`airspace_grid.json`（低空网格邻接图与限飞严重度权重）、`ranking_weights.json`（现行 v1 多路融合与 Softmax 参数）、`ranking_versions.json`（v1/v2 排序画像、清单长度与禁飞覆盖闸门策略）
 - `docs/`：`SPEC.md`（数据契约、时间窗与数值稳定性规格）、`DEPTH.md`（功能模块与陷阱登记）
 - `sample_data/`：基线通告批次、增量/撤单批次、正常签派航线计划与脏数据边界样例
-- `src/airline_notam_index/`：7 个物理隔离业务子包与顶层 SQLite WAL 账本/编排/HTTP/CLI
-- `tests/`：7 个模块独立单测文件与 1 个端到端工作流测试文件
+- `src/airline_notam_index/`：8 个物理隔离业务子包与顶层 SQLite WAL 账本/编排/HTTP/CLI（M8 为 `ranking_rollout_ctl` 新版排序灰度裁定与凭证/复算）
+- `tests/`：8 个模块独立单测文件与 1 个端到端工作流测试文件（含 `test_ranking_rollout_ctl.py`）
